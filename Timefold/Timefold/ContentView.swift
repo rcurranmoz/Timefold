@@ -275,6 +275,11 @@ struct ContentView: View {
     @AppStorage("seenWhatsNewVersion") private var seenWhatsNewVersion = ""
     @State private var showingWhatsNew = false
     @State private var showingChaptersNews = false
+    /// When Latent last went to the background, and the identity of the main
+    /// screen. Coming back on a later day replaces the identity, which throws
+    /// away the old visit's navigation, scroll position and selection.
+    @State private var leftAt: Date?
+    @State private var visit = UUID()
 
     private var isCompact: Bool {
         (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.bounds.width ?? 375) < 375
@@ -362,6 +367,7 @@ struct ContentView: View {
                 floatingHeader
             }
         }
+        .id(visit)
         .task {
             VisitTracker.recordVisit()
             if let forced = DebugOverrides.forcedToday { selectedDate = forced }
@@ -374,15 +380,18 @@ struct ContentView: View {
             // Refresh on foreground only when the day rolled or the data is
             // stale — hopping between apps shouldn't reload every time.
             VisitTracker.recordVisit()
-            // Left on today, back on a later day: today has moved. Without
-            // this the rollover reload fetched yesterday, racing the
-            // notification's load of today.
-            if DebugOverrides.forcedToday == nil, let last = model.lastLoadAt,
-               !Calendar.current.isDateInToday(last),
-               Calendar.current.isDate(selectedDate, inSameDayAs: last) {
-                selectedDate = Date()
+            // Back on a later day: start over from the top of today, not from
+            // wherever the last visit left off. Moving the date first also
+            // keeps the rollover reload from fetching yesterday, which raced
+            // the notification's load of today.
+            if DebugOverrides.forcedToday == nil, let left = leftAt,
+               !Calendar.current.isDateInToday(left) {
+                startNewVisit()
             }
             model.refreshIfNeeded(for: selectedDate)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            leftAt = Date()
         }
         .onReceive(DeepLinkRouter.shared.$pending) { link in
             guard let link else { return }
@@ -749,6 +758,19 @@ struct ContentView: View {
     /// without re-curating (and reshuffling) the day under the reader's finger.
     private func favoriteIDs(in assets: [PHAsset]) -> Set<String> {
         Set(assets.lazy.filter(\.isFavorite).map(\.localIdentifier))
+    }
+
+    /// A fresh screen on today: no pushed photo, no sheets, no selection, the
+    /// grid back at the top. A year asked for by a notification tap
+    /// (`pendingYear`) survives — the new grid scrolls to it on appear.
+    private func startNewVisit() {
+        showingSettings = false
+        showingDatePicker = false
+        showingDeleteConfirmation = false
+        isSelecting = false
+        selectedAssets.removeAll()
+        selectedDate = Date()
+        visit = UUID()
     }
 
     /// Show a day from outside — widget, notification, or a nearby suggestion.

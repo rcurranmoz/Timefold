@@ -706,7 +706,8 @@ struct ContentView: View {
 
     private func shouldShowReveal() -> Bool {
         #if DEBUG
-        return true
+        // LATENT_NO_REVEAL=1 skips it, for looking at the grid in a simulator.
+        return ProcessInfo.processInfo.environment["LATENT_NO_REVEAL"] == nil
         #else
         guard Calendar.current.isDateInToday(selectedDate) else { return false }
         let today = Calendar.current.startOfDay(for: Date())
@@ -1545,7 +1546,6 @@ private struct MemoriesGridView: View {
     @Binding var showingDeleteConfirmation: Bool
 
     private let spacing: CGFloat = 2
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
     @AppStorage(mascotStorageKey) private var mascotRaw = MascotKind.foldy.rawValue
     @AppStorage(hatStorageKey) private var hatRaw = HatKind.none.rawValue
@@ -1629,13 +1629,23 @@ private struct MemoriesGridView: View {
                                                                  height: (heroHeight * displayScale).rounded()))
                                         .padding(.bottom, spacing)
                                 }
-                                LazyVGrid(columns: columns, spacing: spacing) {
-                                    ForEach(chapter.rest, id: \.localIdentifier) { asset in
-                                        cellView(asset, ordered: ordered, index: position[asset.localIdentifier] ?? 0,
-                                                 width: cell, height: cell, thumbPixels: thumbPixels)
+                                // Plain fixed-height rows, not a LazyVGrid. A lazy grid
+                                // nested in this lazy stack only ever reported an
+                                // estimate of its height, short by a row or two, so
+                                // the scroll view sprang back before the last photos
+                                // of the day could be reached.
+                                let rows = Self.rows(of: chapter.rest.filter { !deletedAssets.contains($0.localIdentifier) })
+                                ForEach(rows, id: \.first!.localIdentifier) { row in
+                                    HStack(spacing: spacing) {
+                                        ForEach(row, id: \.localIdentifier) { asset in
+                                            cellView(asset, ordered: ordered, index: position[asset.localIdentifier] ?? 0,
+                                                     width: cell, height: cell, thumbPixels: thumbPixels)
+                                        }
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(height: cell)
+                                    .padding(.bottom, row.first === rows.last?.first ? 6 : spacing)
                                 }
-                                .padding(.bottom, 6)
                             } header: {
                                 ChapterHeader(year: chapter.year, count: chapter.items.count, noun: itemNoun)
                                     .id(Chapter.anchor(chapter.year))
@@ -1705,6 +1715,11 @@ private struct MemoriesGridView: View {
             // for decoding the next screenful ahead of them.
             .onAppear { ThumbnailPrefetcher.shared.update(center: index) }
         }
+    }
+
+    /// Three to a row, the last row left-aligned and possibly short.
+    private static func rows(of assets: [PHAsset]) -> [[PHAsset]] {
+        stride(from: 0, to: assets.count, by: 3).map { Array(assets[$0..<min($0 + 3, assets.count)]) }
     }
 
     private func jump(_ proxy: ScrollViewProxy, chapters: [Chapter]) {

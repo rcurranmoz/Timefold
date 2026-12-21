@@ -1850,6 +1850,12 @@ private struct GridCellView: View {
                 }
             }
         }
+        // Pin the cell to its slot. The badge and selection layers are built
+        // from Spacers, which make the ZStack as wide as it is offered. Grid
+        // rows are plain HStacks (not LazyVGrid columns), so a hearted or
+        // stacked cell would swallow the row's spare width and draw its photo
+        // centred in a black gap, shoving the next photo along.
+        .frame(width: cellSize, height: cellHeight ?? cellSize)
     }
 
     private var cellContent: some View {

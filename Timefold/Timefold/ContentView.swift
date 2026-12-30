@@ -275,6 +275,11 @@ struct ContentView: View {
     @AppStorage("seenWhatsNewVersion") private var seenWhatsNewVersion = ""
     @State private var showingWhatsNew = false
     @State private var showingChaptersNews = false
+    /// When Latent last went to the background, and the identity of the main
+    /// screen. Coming back on a later day replaces the identity, which throws
+    /// away the old visit's navigation, scroll position and selection.
+    @State private var leftAt: Date?
+    @State private var visit = UUID()
 
     private var isCompact: Bool {
         (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.bounds.width ?? 375) < 375
@@ -362,6 +367,7 @@ struct ContentView: View {
                 floatingHeader
             }
         }
+        .id(visit)
         .task {
             VisitTracker.recordVisit()
             if let forced = DebugOverrides.forcedToday { selectedDate = forced }
@@ -374,15 +380,18 @@ struct ContentView: View {
             // Refresh on foreground only when the day rolled or the data is
             // stale — hopping between apps shouldn't reload every time.
             VisitTracker.recordVisit()
-            // Left on today, back on a later day: today has moved. Without
-            // this the rollover reload fetched yesterday, racing the
-            // notification's load of today.
-            if DebugOverrides.forcedToday == nil, let last = model.lastLoadAt,
-               !Calendar.current.isDateInToday(last),
-               Calendar.current.isDate(selectedDate, inSameDayAs: last) {
-                selectedDate = Date()
+            // Back on a later day: start over from the top of today, not from
+            // wherever the last visit left off. Moving the date first also
+            // keeps the rollover reload from fetching yesterday, which raced
+            // the notification's load of today.
+            if DebugOverrides.forcedToday == nil, let left = leftAt,
+               !Calendar.current.isDateInToday(left) {
+                startNewVisit()
             }
             model.refreshIfNeeded(for: selectedDate)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            leftAt = Date()
         }
         .onReceive(DeepLinkRouter.shared.$pending) { link in
             guard let link else { return }
@@ -697,7 +706,8 @@ struct ContentView: View {
 
     private func shouldShowReveal() -> Bool {
         #if DEBUG
-        return true
+        // LATENT_NO_REVEAL=1 skips it, for looking at the grid in a simulator.
+        return ProcessInfo.processInfo.environment["LATENT_NO_REVEAL"] == nil
         #else
         guard Calendar.current.isDateInToday(selectedDate) else { return false }
         let today = Calendar.current.startOfDay(for: Date())
@@ -749,6 +759,19 @@ struct ContentView: View {
     /// without re-curating (and reshuffling) the day under the reader's finger.
     private func favoriteIDs(in assets: [PHAsset]) -> Set<String> {
         Set(assets.lazy.filter(\.isFavorite).map(\.localIdentifier))
+    }
+
+    /// A fresh screen on today: no pushed photo, no sheets, no selection, the
+    /// grid back at the top. A year asked for by a notification tap
+    /// (`pendingYear`) survives — the new grid scrolls to it on appear.
+    private func startNewVisit() {
+        showingSettings = false
+        showingDatePicker = false
+        showingDeleteConfirmation = false
+        isSelecting = false
+        selectedAssets.removeAll()
+        selectedDate = Date()
+        visit = UUID()
     }
 
     /// Show a day from outside — widget, notification, or a nearby suggestion.
@@ -1523,7 +1546,6 @@ private struct MemoriesGridView: View {
     @Binding var showingDeleteConfirmation: Bool
 
     private let spacing: CGFloat = 2
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
     @AppStorage(mascotStorageKey) private var mascotRaw = MascotKind.foldy.rawValue
     @AppStorage(hatStorageKey) private var hatRaw = HatKind.none.rawValue
@@ -1607,13 +1629,23 @@ private struct MemoriesGridView: View {
                                                                  height: (heroHeight * displayScale).rounded()))
                                         .padding(.bottom, spacing)
                                 }
-                                LazyVGrid(columns: columns, spacing: spacing) {
-                                    ForEach(chapter.rest, id: \.localIdentifier) { asset in
-                                        cellView(asset, ordered: ordered, index: position[asset.localIdentifier] ?? 0,
-                                                 width: cell, height: cell, thumbPixels: thumbPixels)
+                                // Plain fixed-height rows, not a LazyVGrid. A lazy grid
+                                // nested in this lazy stack only ever reported an
+                                // estimate of its height, short by a row or two, so
+                                // the scroll view sprang back before the last photos
+                                // of the day could be reached.
+                                let rows = Self.rows(of: chapter.rest.filter { !deletedAssets.contains($0.localIdentifier) })
+                                ForEach(rows, id: \.first!.localIdentifier) { row in
+                                    HStack(spacing: spacing) {
+                                        ForEach(row, id: \.localIdentifier) { asset in
+                                            cellView(asset, ordered: ordered, index: position[asset.localIdentifier] ?? 0,
+                                                     width: cell, height: cell, thumbPixels: thumbPixels)
+                                        }
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(height: cell)
+                                    .padding(.bottom, row.first === rows.last?.first ? 6 : spacing)
                                 }
-                                .padding(.bottom, 6)
                             } header: {
                                 ChapterHeader(year: chapter.year, count: chapter.items.count, noun: itemNoun)
                                     .id(Chapter.anchor(chapter.year))
@@ -1683,6 +1715,11 @@ private struct MemoriesGridView: View {
             // for decoding the next screenful ahead of them.
             .onAppear { ThumbnailPrefetcher.shared.update(center: index) }
         }
+    }
+
+    /// Three to a row, the last row left-aligned and possibly short.
+    private static func rows(of assets: [PHAsset]) -> [[PHAsset]] {
+        stride(from: 0, to: assets.count, by: 3).map { Array(assets[$0..<min($0 + 3, assets.count)]) }
     }
 
     private func jump(_ proxy: ScrollViewProxy, chapters: [Chapter]) {
@@ -1813,6 +1850,12 @@ private struct GridCellView: View {
                 }
             }
         }
+        // Pin the cell to its slot. The badge and selection layers are built
+        // from Spacers, which make the ZStack as wide as it is offered. Grid
+        // rows are plain HStacks (not LazyVGrid columns), so a hearted or
+        // stacked cell would swallow the row's spare width and draw its photo
+        // centred in a black gap, shoving the next photo along.
+        .frame(width: cellSize, height: cellHeight ?? cellSize)
     }
 
     private var cellContent: some View {
@@ -2024,9 +2067,12 @@ private struct MemoryPagerView: View {
     @AppStorage("shareWithFrame") private var shareWithFrame: Bool = true
 
     @State private var selection: Int = 0
-    @State private var showingShare = false
-    @State private var isPreparingShare = false
+    /// Set once there is something to share; setting it opens the sheet.
     @State private var shareItem: ShareItem?
+    @State private var shareTask: Task<Void, Never>?
+    /// iCloud download of the video being shared, 0...1.
+    @State private var shareProgress: Double?
+    @State private var showingShareError = false
     @State private var loadedImages: [String: UIImage] = [:]
     @State private var dragOffset: CGFloat = 0
     @State private var opacity: Double = 1.0
@@ -2041,10 +2087,12 @@ private struct MemoryPagerView: View {
     /// the assets handed in can be snapshots from when the day was curated.
     @State private var isFavorite = false
     
-    enum ShareItem {
-        case image(UIImage)
-        case video(PHAsset)
+    struct ShareItem: Identifiable {
+        let id = UUID()
+        let content: Any
     }
+
+    private var isPreparingShare: Bool { shareTask != nil }
     
     private var currentImage: UIImage? {
         guard let asset = currentAsset else { return nil }
@@ -2164,6 +2212,16 @@ private struct MemoryPagerView: View {
                     .zIndex(2)
             }
 
+            if isPreparingShare, currentAssetIsVideo {
+                // Late in, quick out: a video already on the phone is ready
+                // before this would have finished appearing.
+                sharePreparingPill
+                    .transition(.asymmetric(
+                        insertion: .opacity.animation(.easeOut(duration: 0.2).delay(0.3)),
+                        removal: .opacity.animation(.easeOut(duration: 0.2))))
+                    .zIndex(3)
+            }
+
             // Year badge overlay
             VStack {
                 if let date = assets[safe: selection]?.creationDate {
@@ -2236,9 +2294,7 @@ private struct MemoryPagerView: View {
                 .accessibilityLabel(isFavorite ? "Unfavorite" : "Favorite")
 
                 // Share button
-                Button {
-                    showingShare = true
-                } label: {
+                Button(action: prepareShare) {
                     Image(systemName: "square.and.arrow.up")
                         .fontWeight(.semibold)
                         .foregroundStyle(.primary)
@@ -2264,69 +2320,98 @@ private struct MemoryPagerView: View {
                 selection = i
             }
         }
-        .sheet(isPresented: $showingShare) {
-            if let shareItem {
-                switch shareItem {
-                case .image(let image):
-                    ActivityView(activityItems: [image])
-                case .video(let asset):
-                    VideoActivityView(asset: asset)
-                }
-            }
+        .sheet(item: $shareItem) { item in
+            ActivityView(activityItems: [item.content])
         }
-        .onChange(of: showingShare) { newValue in
-            if newValue {
-                // Prepare share content
-                isPreparingShare = true
-                
-                Task {
-                    if currentAssetIsVideo, let asset = currentAsset {
-                        // For videos, just pass the asset
-                        await MainActor.run {
-                            shareItem = .video(asset)
-                            isPreparingShare = false
-                        }
-                    } else if !shareWithFrame, let currentImage {
-                        await MainActor.run {
-                            shareItem = .image(currentImage)
-                            isPreparingShare = false
-                        }
-                    } else {
-                        // Photos: render the branded story frame on demand —
-                        // eagerly rendering one per swiped page burned CPU
-                        // and memory for shares that never happened.
-                        if let currentImage, let asset = currentAsset {
-                            let storyImage = await Task.detached(priority: .userInitiated) {
-                                return createStoryImage(from: currentImage, asset: asset) ?? currentImage
-                            }.value
-
-                            await MainActor.run {
-                                shareItem = .image(storyImage)
-                                isPreparingShare = false
-                            }
-                        } else {
-                            await MainActor.run {
-                                isPreparingShare = false
-                                showingShare = false
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Clean up when sheet is dismissed
-                shareItem = nil
-            }
+        .alert("Couldn't share this video", isPresented: $showingShareError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("If it's stored in iCloud, check your connection and try again.")
         }
+        // The share was for the photo that was on screen when it was asked for.
+        .onChange(of: currentAsset?.localIdentifier) { cancelShare() }
+        .onDisappear { cancelShare() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             // Dismiss share sheet when returning from Instagram
-            if showingShare {
+            if shareItem != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    showingShare = false
+                    shareItem = nil
                 }
             }
         }
     }
     
+    /// Get the photo or video ready, then open the share sheet. In that order:
+    /// a sheet opened first is a blank white card until there's something in it.
+    private func prepareShare() {
+        guard shareTask == nil, let asset = currentAsset else { return }
+        let image = currentImage
+        shareProgress = nil
+
+        shareTask = Task {
+            var content: Any?
+            if asset.mediaType == .video {
+                do {
+                    content = try await VideoShare.file(for: asset) { progress in
+                        Task { @MainActor in shareProgress = progress }
+                    }
+                } catch {
+                    // A cancelled share has already been cleaned up.
+                    guard !Task.isCancelled else { return }
+                    showingShareError = true
+                }
+            } else if let image {
+                // Photos: render the branded story frame on demand —
+                // eagerly rendering one per swiped page burned CPU
+                // and memory for shares that never happened.
+                content = shareWithFrame
+                    ? await Task.detached(priority: .userInitiated) {
+                        createStoryImage(from: image, asset: asset) ?? image
+                    }.value
+                    : image
+            }
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) { shareTask = nil }
+            if let content { shareItem = ShareItem(content: content) }
+        }
+    }
+
+    private func cancelShare() {
+        shareTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) { shareTask = nil }
+    }
+
+    /// Says why nothing has opened yet, and offers a way out of a long download.
+    private var sharePreparingPill: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                Text(shareProgress.map { "Getting video from iCloud… \(Int($0 * 100))%" } ?? "Preparing video…")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Button(action: cancelShare) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel sharing")
+            }
+            .foregroundStyle(.white)
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(.black.opacity(0.65)))
+            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+            // Clear of the video player's own controls.
+            .padding(.bottom, 90)
+        }
+    }
+
     /// One page of the pager, factored out to keep the type-checker happy.
     private func pagerPage(index: Int, asset: PHAsset) -> some View {
         let shown = displayed(asset)
@@ -3276,45 +3361,6 @@ private struct ActivityView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-
-private struct VideoActivityView: UIViewControllerRepresentable {
-    let asset: PHAsset
-    @Environment(\.presentationMode) private var presentationMode
-    @State private var videoURL: URL?
-    
-    func makeUIViewController(context: Context) -> UIViewController {
-        let container = UIViewController()
-        
-        // Request the video file
-        let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .highQualityFormat
-        
-        PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, audioMix, info in
-            guard let urlAsset = avAsset as? AVURLAsset else { return }
-            
-            DispatchQueue.main.async {
-                // Create activity view controller with the video URL
-                let activityVC = UIActivityViewController(
-                    activityItems: [urlAsset.url],
-                    applicationActivities: nil
-                )
-                
-                activityVC.completionWithItemsHandler = { activityType, completed, returnedItems, error in
-                    DispatchQueue.main.async {
-                        presentationMode.wrappedValue.dismiss()
-                    }
-                }
-                
-                container.present(activityVC, animated: true)
-            }
-        }
-        
-        return container
-    }
-    
-    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
 }
 
 // MARK: - Notification Manager
